@@ -1,27 +1,35 @@
-from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from fastapi import APIRouter, HTTPException, UploadFile, File
 import os
-import uuid
+import sys
+from pathlib import Path
 from datetime import datetime
-from vector_stores.pinecone import vector_store
+
+# Add server directory to path to ensure local imports work
+server_dir = Path(__file__).parent.parent
+if str(server_dir) not in sys.path:
+    sys.path.insert(0, str(server_dir))
+
+from celery.result import AsyncResult
+from celery_setup.celery_app import celery_app
+from celery_setup.tasks.embeddings import process_pdf_embeddings
 
 router = APIRouter()
-
 
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
+
 @router.post("/create-embeddings")
 async def create_embeddings(file: UploadFile = File(...)):
     """
-    Upload a PDF file, extract text, split into chunks, and store in Pinecone vector store.
+    Upload a PDF file and trigger background processing with Celery.
+    The file will be processed asynchronously: extract text, split into chunks, and store in Pinecone vector store.
     
     Args:
         file: PDF file to upload
         
     Returns:
-        JSON response with processing results
+        JSON response with task_id for tracking processing status
     """
     try:
         # ✅ Check if file is PDF
@@ -36,71 +44,48 @@ async def create_embeddings(file: UploadFile = File(...)):
         with open(file_path, "wb") as f:
             content = await file.read()
             f.write(content)
-
-        # ✅ Load PDF and extract text
-        loader = PyPDFLoader(file_path=file_path)
-        docs = loader.load()
-        
-        if not docs:
-            raise HTTPException(status_code=400, detail="PDF file is empty or could not be read.")
-        
-        # ✅ Split documents into chunks
-        text_splitter = RecursiveCharacterTextSplitter(
-            chunk_size=500,
-            chunk_overlap=100,
-        )
-        split_docs = text_splitter.split_documents(docs)
-        
-        # ✅ Add metadata to each document chunk
-        file_id = str(uuid.uuid4())
-        for i, doc in enumerate(split_docs):
-            # Preserve existing metadata
-            if not doc.metadata:
-                doc.metadata = {}
-            
-            # Add file-specific metadata
-            doc.metadata.update({
-                "file_name": file_name,
-                "file_id": file_id,
-                "chunk_index": i,
-                "total_chunks": len(split_docs),
-                "source": file_path,
-            })
-            
-            # Preserve page number if available
-            if "page" in doc.metadata:
-                doc.metadata["page_number"] = doc.metadata["page"]
-        
-        # ✅ Add documents to vector store (using async method)
-        # Generate unique IDs for each chunk
-        chunk_ids = [f"{file_id}_chunk_{i}" for i in range(len(split_docs))]
         
         try:
-            # Use async method since we're in an async FastAPI route
-            added_ids = await vector_store.aadd_documents(
-                documents=split_docs,
-                ids=chunk_ids,
-            )
+            # Try using the task function directly
+            print("\n📤 Sending task using .delay()...")
+            task = process_pdf_embeddings.delay(file_path, file_name)
+            print(f"✅ Task sent successfully!")
+            print(f"📋 Task ID: {task.id}")
+            print(f"📊 Task State: {task.state}")
+            print("=" * 60 + "\n")
+        except Exception as task_error:
+            print(f"\n❌ Failed to send task using .delay(): {str(task_error)}")
+            print(f"   Error type: {type(task_error).__name__}")
             
-            return {
-                "message": "PDF processed and stored successfully",
-                "file_name": file_name,
-                "file_id": file_id,
-                "num_chunks": len(split_docs),
-                "chunk_ids": added_ids[:5],  # Return first 5 IDs as sample
-                "sample_chunks": [
-                    {
-                        "content": doc.page_content[:200] + "..." if len(doc.page_content) > 200 else doc.page_content,
-                        "metadata": doc.metadata
-                    } 
-                    for doc in split_docs[:2]
-                ],
-            }
-        except Exception as e:
-            raise HTTPException(
-                status_code=500, 
-                detail=f"Error storing documents in vector store: {str(e)}"
-            )
+            # Try alternative method using send_task
+            print("\n🔄 Trying alternative method: send_task()...")
+            try:
+                task = celery_app.send_task(
+                    "process_pdf_embeddings",
+                    args=[file_path, file_name]
+                )
+                print(f"✅ Task sent successfully using send_task()!")
+                print(f"📋 Task ID: {task.id}")
+                print(f"📊 Task State: {task.state}")
+                print("=" * 60 + "\n")
+            except Exception as send_error:
+                print(f"❌ Failed to send task using send_task(): {str(send_error)}")
+                print(f"   Error type: {type(send_error).__name__}")
+                import traceback
+                traceback.print_exc()
+                print("=" * 60 + "\n")
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to trigger background task: {str(send_error)}. Make sure Celery worker is running and Redis is connected."
+                )
+        
+        return {
+            "message": "PDF upload successful. Processing started in background.",
+            "task_id": task.id,
+            "file_name": file_name,
+            "status": "PENDING",
+            "status_url": f"/api/pdfs/task-status/{task.id}"
+        }
             
     except HTTPException:
         # Re-raise HTTP exceptions
@@ -109,5 +94,66 @@ async def create_embeddings(file: UploadFile = File(...)):
         # Handle any other unexpected errors
         raise HTTPException(
             status_code=500,
-            detail=f"Error processing PDF: {str(e)}"
+            detail=f"Error uploading PDF: {str(e)}"
+        )
+
+
+@router.get("/task-status/{task_id}")
+async def get_task_status(task_id: str):
+    """
+    Get the status of a background processing task.
+    
+    Args:
+        task_id: The task ID returned from /create-embeddings endpoint
+        
+    Returns:
+        JSON response with task status and results (if completed)
+    """
+    try:
+        task_result = AsyncResult(task_id, app=celery_app)
+        
+        if task_result.state == 'PENDING':
+            response = {
+                "task_id": task_id,
+                "state": task_result.state,
+                "status": "Task is waiting to be processed",
+                "progress": 0
+            }
+        elif task_result.state == 'PROCESSING':
+            response = {
+                "task_id": task_id,
+                "state": task_result.state,
+                "status": task_result.info.get('status', 'Processing...'),
+                "progress": task_result.info.get('progress', 0)
+            }
+        elif task_result.state == 'SUCCESS':
+            response = {
+                "task_id": task_id,
+                "state": task_result.state,
+                "status": "Task completed successfully",
+                "result": task_result.info,
+                "progress": 100
+            }
+        elif task_result.state == 'FAILURE':
+            response = {
+                "task_id": task_id,
+                "state": task_result.state,
+                "status": "Task failed",
+                "error": task_result.info.get('error', str(task_result.info)),
+                "progress": 0
+            }
+        else:
+            response = {
+                "task_id": task_id,
+                "state": task_result.state,
+                "status": f"Task state: {task_result.state}",
+                "info": task_result.info
+            }
+        
+        return response
+        
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error checking task status: {str(e)}"
         )
